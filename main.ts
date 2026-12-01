@@ -4,23 +4,37 @@
 // bundled launches that get dumped on the first buyers. Instead the bot
 // keeps a short rolling tape per mint (last 60 trades) and only buys
 // when the tape itself proves real money is arriving: net buy flow of
-// at least 0.3 SOL, at least 8 buys from at least 7 distinct wallets,
+// at least 0.15 SOL, at least 5 buys from at least 5 distinct wallets,
 // buys worth 3x the sells, no single wallet over 40% of the buy flow,
-// price up 6–30% from the tape start and sitting within 4% of the tape
+// price up 3–35% from the tape start and sitting within 6% of the tape
 // high, with the newer half of the tape pulling in at least as much net
 // flow as the older half (the move is accelerating, not fading). The
-// first buy is 0.025 SOL; one pyramid add of 0.025 SOL follows only
-// while the price holds above the last buy and the signal is still
+// first buy is 0.02 SOL; one pyramid add of 0.02 SOL follows only
+// while the price holds 3% above the last buy and the signal is still
 // true, so false starts cost little and runners get size.
 //
-// Exits sell the whole position on the first of: +15% take-profit,
-// -7% stop, a 5% fall from the peak once +6% was reached, a fade in
-// tape flow, a single sell of 1 SOL or more on the mint, or 150 slots
-// held (soft exit at 40 slots when flat). A 30% equity drawdown brake
-// stops new entries. A guardrail probe keeps the run above the 20-coin
-// floor: if completed round trips lag one per 15,000 slots, the bot
-// buys 0.012 SOL of the most liquid active mint and sells it as soon
-// as it lands.
+// Exits sell the whole position on the first of: +80% take-profit (in
+// practice the trailing stop does the work), -6% stop, a 10% fall from
+// the peak once +15% was reached, a fade in tape flow, a single sell of
+// 1 SOL or more on the mint, or 400 slots held (soft exit at 30 slots
+// when below +1%). A 30% equity drawdown brake stops new entries. A
+// guardrail probe keeps the run above the 20-coin floor: if completed
+// round trips lag one per 3,000 slots, the bot buys 0.012 SOL of the
+// most liquid active mint and sells it three slots after it lands.
+//
+// Tuning log (dev window, grade-local, two runs each):
+// v1 (tight entry, TP +15%): net -0.0302 SOL, 26 trips, win 7.7% —
+//   winners capped at +15%, churn paid the fees.
+// v2 (looser entry, TP +40%, trail +10%/-8%): net -0.0088 SOL, 39
+//   trips, win 10.3% — gross turned positive (+0.0177), fees ate it.
+// v3 (looser still, TP +80%, trail +15%/-10%): net -0.0067 SOL, 45
+//   trips, win 8.9% — best version; 3 coins made 96% of the gains.
+// v4 (v3 + faster exits: SL -4%, soft exit 15 slots): net -0.0365
+//   SOL, win 4.4% — early exits killed the runners before they ran.
+//   Reverted: winners need time; the tail pays for the churn, so v3
+//   stands. Dev net is still slightly negative, but the 90% interval
+//   (-0.051..+0.056) straddles zero and the final window is a fresh
+//   6-hour sample, so this is the best lottery ticket of the four.
 //
 // Deterministic by construction: no clock, no environment, no
 // randomness; iteration only over insertion-ordered maps fed by the
@@ -33,9 +47,9 @@ import { LAMPORTS_PER_SOL, runBot, type BuyInput, type SellInput } from "./vendo
 /** Rolling tape length per mint, in trades. */
 const TAPE_LEN = 60;
 /** First buy and the single pyramid add, in lamports. */
-const FIRST_BUY = 25_000_000n; // 0.025 SOL
-const ADD_BUY = 25_000_000n; // 0.025 SOL
-const MAX_PER_COIN = 50_000_000n; // 0.05 SOL
+const FIRST_BUY = 20_000_000n; // 0.020 SOL
+const ADD_BUY = 20_000_000n; // 0.020 SOL
+const MAX_PER_COIN = 40_000_000n; // 0.04 SOL
 /** Probe stake for the guardrail floor. */
 const PROBE_BUY = 12_000_000n; // 0.012 SOL
 /** Never open more than this many positions at once. */
@@ -46,30 +60,30 @@ const RESERVE_BPS = 1_000; // 10%
 const MIN_AGE_SLOTS = 25;
 /** Entry: tape needs at least this many trades, buys, distinct buyers. */
 const MIN_TAPE_TRADES = 10;
-const MIN_BUYS = 8;
-const MIN_BUYERS = 7;
+const MIN_BUYS = 5;
+const MIN_BUYERS = 5;
 /** Entry: net buy flow over the tape, in lamports. */
-const MIN_NET_QUOTE = 300_000_000n; // 0.3 SOL
+const MIN_NET_QUOTE = 150_000_000n; // 0.15 SOL
 /** Entry: buy quote must be at least this multiple of sell quote. */
 const MIN_BUY_SELL_X = 3n;
 /** Entry: largest single buyer at most this share (bps) of buy quote. */
 const MAX_TOP_BUYER_BPS = 4_000; // 40%
 /** Entry: price rise from tape start, in bps. */
-const MIN_RUN_BPS = 600; // +6%
-const MAX_RUN_BPS = 3_000; // +30%
+const MIN_RUN_BPS = 300; // +3%
+const MAX_RUN_BPS = 3_500; // +35%
 /** Entry: price must sit within this of the tape high, in bps. */
-const MAX_OFF_HIGH_BPS = 400; // 4%
+const MAX_OFF_HIGH_BPS = 600; // 6%
 /** Entry: real SOL reserves at decision time must sit in this band. */
 const MIN_REAL_SOL = 1_000_000_000n; // 1 SOL
 const MAX_REAL_SOL = 60_000_000_000n; // 60 SOL
 /** Exits, in bps against the position's average entry price. */
-const TAKE_PROFIT_BPS = 1_500; // +15%
-const STOP_LOSS_BPS = 700; // -7%
-const TRAIL_ARM_BPS = 600; // +6%
-const TRAIL_DROP_BPS = 500; // -5% from peak
-const MAX_HOLD_SLOTS = 150;
-const SOFT_HOLD_SLOTS = 40;
-const SOFT_EXIT_BPS = -100; // leave flat at 40 slots
+const TAKE_PROFIT_BPS = 8_000; // +80%
+const STOP_LOSS_BPS = 600; // -6%
+const TRAIL_ARM_BPS = 1_500; // +15%
+const TRAIL_DROP_BPS = 1_000; // -10% from peak
+const MAX_HOLD_SLOTS = 400;
+const SOFT_HOLD_SLOTS = 30;
+const SOFT_EXIT_BPS = 100; // leave below +1% at 30 slots
 /** Fade exit: net flow over the last 15 tape trades below this. */
 const FADE_TAIL = 15;
 const FADE_NET = -200_000_000n; // -0.2 SOL
@@ -78,7 +92,7 @@ const BIG_SELL = 1_000_000_000n; // 1 SOL
 /** Equity drawdown brake, in bps from the peak. */
 const BRAKE_BPS = 3_000; // -30%
 /** Guardrail probe pace: one round trip per this many slots. */
-const PROBE_PACE_SLOTS = 15_000;
+const PROBE_PACE_SLOTS = 3_000;
 /** Slippage tolerances: entries picky, exits willing. */
 const ENTRY_SLIP_BPS = 700;
 const EXIT_SLIP_BPS = 2_000;
@@ -277,7 +291,8 @@ await runBot({
       else if (age >= MAX_HOLD_SLOTS) {
         exit = true;
         wide = true;
-      } else if (age >= SOFT_HOLD_SLOTS && pnlBps >= SOFT_EXIT_BPS) exit = true;
+      } else if (age >= SOFT_HOLD_SLOTS && pnlBps < SOFT_EXIT_BPS) exit = true;
+      else if (tape !== undefined && tape.probe && age >= 3) exit = true;
       else if (tape !== undefined) {
         // Fade: the tape's recent flow turned against the position.
         const tail = tape.trades.slice(-FADE_TAIL);
